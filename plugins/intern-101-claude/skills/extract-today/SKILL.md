@@ -40,49 +40,35 @@ Extract all? Or enter numbers to skip (e.g. "skip 2"):
 
 Flag any session under 5 KB: "Session #N is very small (X KB). Include anyway?"
 
-## Step 3 — Phase 1: Parse each confirmed session
+## Step 3 — Phase 1: Clean each confirmed session
 
 For each confirmed session, run:
 
 ```bash
-python "${CLAUDE_PLUGIN_ROOT}/scripts/chat_context_extractor.py" "<jsonl_path>" 2>&1
+python "${CLAUDE_PLUGIN_ROOT}/scripts/chat_context_extractor.py" "<jsonl_path>" --tmp 2>&1
 ```
 
-Parse the last non-empty line of stdout as JSON.
-If a session returns `ERROR:` → report it and skip.
-
-You now have one JSON object per session with this schema:
-```json
-{
-  "session_id": "str",
-  "custom_title": "str",
-  "model": "str",
-  "date": "YYYY-MM-DD",
-  "first_ts": "str",
-  "last_ts": "str",
-  "turns": [
-    {"role": "user",      "hhmm": "HH:MM", "text": "str"},
-    {"role": "assistant", "hhmm": "HH:MM", "text": "str", "tools": ["str"]}
-  ],
-  "files_modified": ["str"],
-  "session_count": 1,
-  "project_root": "str",
-  "total_user": 0,
-  "total_assistant": 0
-}
-```
-
-Verify `turns` is non-empty; if not, report and skip that session.
+The last line is `OK:<handoff file>`. If a session returns `ERROR:`, report it
+and skip. Do not read the handoff files yourself. Each holds JSON with
+`session_id`, `date`, `custom_title`, `model`, `duration`, `turns`
+(`{role, hhmm, text, tools?: [{call, result?, failed?}]}`), `files_created`,
+`files_updated`, `project_root`, `total_user`, `total_assistant`.
 
 ## Step 4 — Phase 2: Dispatch synthesis agents
 
-Spawn one **`intern-101:chat-context-extractor`** sub-agent **per session simultaneously** (do not wait for one to finish before spawning the next).
+Spawn one **`intern-101:chat-context-extractor`** sub-agent **per session simultaneously** (do not wait for one to finish before spawning the next), each with:
 
-For each session, pass the full lean JSON from Step 3 as the agent's prompt, prefixed with:
+> Write a context document from this cleaned session file.
+> JSON file: `<handoff file>`
+> Index script: `${CLAUDE_PLUGIN_ROOT}/scripts/update_index.py`
 
-> Synthesize a context document from this cleaned session JSON and write it to disk. JSON: `<paste full JSON here>`
+Wait for all agents to complete. Each agent writes its own `.md` file and adds its INDEX.md row.
 
-Wait for all agents to complete. Each agent writes its own `.md` file and updates INDEX.md — no manual file writing needed.
+Then delete every handoff file, including those whose agent failed:
+
+```bash
+python "${CLAUDE_PLUGIN_ROOT}/scripts/chat_context_extractor.py" --cleanup "<handoff file>"
+```
 
 ## Step 5 — Summary
 

@@ -41,7 +41,7 @@ Which session would you like to resume? Load:
 ## Step 3 — Load what was chosen
 
 **Option a — Summary only:**
-Read chosen `chat-contexts/<filename>`. Extract and present only `## Summary`, `## Key Decisions & Findings`, and `## Next Steps`. Do not surface the full file in context.
+Read chosen `chat-contexts/<filename>`. Extract and present only `## Summary`, `## Where It Stands`, `## Decisions & Constraints`, `## Findings` (`## Key Decisions & Findings` in older notes), `## Ruled Out`, and `## Next Steps`. Do not surface the full file in context.
 
 **Option b — Summary + progress:**
 Read summary sections as above. Then check `projects/` for sub-project progress matching the session tags and load it. If multiple projects match, ask which one. If none match, say no matching progress file was found.

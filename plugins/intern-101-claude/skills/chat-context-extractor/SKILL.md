@@ -66,55 +66,37 @@ Parse last non-empty line. If `ERROR:` → report and stop.
 
 ## Step 1 — Clean the Transcript
 
-Run the cleaner (substitute the resolved path for `<path>`).
-
-If `CLAUDE_PLUGIN_ROOT` is set in the environment, use it directly. Otherwise derive the
-plugin root by walking up from `cwd` until a directory containing
-`scripts/chat_context_extractor.py` is found (same logic as `get_plugin_root()` in
-`scripts/lib/utils.py`).
+Run the cleaner (substitute the resolved path for `<path>`):
 
 ```bash
-python -c "
-import os, sys, subprocess
-from pathlib import Path
-
-root = os.environ.get('CLAUDE_PLUGIN_ROOT', '').strip()
-if not root:
-    p = Path(os.getcwd())
-    while p != p.parent:
-        if (p / 'scripts' / 'chat_context_extractor.py').exists():
-            root = str(p)
-            break
-        p = p.parent
-if not root:
-    sys.exit('ERROR: cannot resolve plugin root — set CLAUDE_PLUGIN_ROOT or run from inside the plugin tree')
-
-result = subprocess.run(
-    [sys.executable, os.path.join(root, 'scripts', 'chat_context_extractor.py'), sys.argv[1]],
-    capture_output=True, text=True
-)
-print(result.stdout, end='')
-if result.returncode:
-    print(result.stderr, file=sys.stderr)
-    sys.exit(result.returncode)
-" "<path>" 2>&1
+python "${CLAUDE_PLUGIN_ROOT}/scripts/chat_context_extractor.py" "<path>" --tmp 2>&1
 ```
 
-Parse the last non-empty line of stdout as JSON.
-If the line starts with `ERROR:` → report the error and stop.
-If `turns` is empty → report "metadata-only or corrupted session" and stop.
+The last line is `OK:<handoff file>`: cleaned JSON, with secrets removed, in the
+system temp folder. If it starts with `ERROR:`, report it and stop. Do not read
+the file yourself.
 
 ---
 
 ## Step 2 — Dispatch Synthesis Agent
 
-Using the **Agent tool**, invoke the `intern-101:chat-context-extractor` agent.
+Using the **Agent tool**, invoke the `intern-101:chat-context-extractor` agent with:
 
-Pass the full JSON object from Step 1 as the agent's prompt, prefixed with:
-
-> Synthesize a context document from this cleaned session JSON and write it to disk. JSON: `<paste full JSON here>`
+> Write a context document from this cleaned session file.
+> JSON file: `<handoff file>`
+> Index script: `${CLAUDE_PLUGIN_ROOT}/scripts/update_index.py`
 
 Wait for the agent to return its confirmation block, then output it verbatim.
+
+---
+
+## Step 3 — Delete the Handoff File
+
+Run this after the agent returns, whether it succeeded or failed:
+
+```bash
+python "${CLAUDE_PLUGIN_ROOT}/scripts/chat_context_extractor.py" --cleanup "<handoff file>"
+```
 
 ---
 
@@ -124,3 +106,4 @@ Wait for the agent to return its confirmation block, then output it verbatim.
 - Step 1 produces `ERROR:` → report, stop
 - Existing output file → agent appends `_v2`, `_v3` suffix
 - Multiple session IDs in JSON → agent notes in Summary
+- Agent fails → still run Step 3

@@ -129,8 +129,7 @@ class PackageIsolation(unittest.TestCase):
                              'payload': {'type': 'message', 'role': role,
                                          'content': [{'type': 'text', 'text': text}]}})
         else:
-            slug = (str(project.resolve()).replace('\\', '/').replace(':', '-').replace('/', '-')
-                    .replace("'", '').replace(' ', '-').replace('_', '-').lstrip('-'))
+            slug = re.sub(r'[^A-Za-z0-9]', '-', str(project.resolve())).lstrip('-')
             history = home / '.claude/projects' / slug / (sid + '.jsonl')
             rows = [{'type': role, 'sessionId': sid, 'timestamp': timestamp,
                      'message': {'content': text}} for role, text in

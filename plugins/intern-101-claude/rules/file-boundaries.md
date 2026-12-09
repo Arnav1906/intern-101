@@ -5,6 +5,7 @@ Always-on safety rule. All intern-101 skills must obey these constraints.
 ## Path safety
 
 - Never write to any path outside the current working directory tree
+- Exception: the cleaner may create its own `intern101-*.json` handoff file in the system temp folder and delete it with `--cleanup`, without asking
 - Resolve all paths before writing; reject any path containing `..` segments that escape the project root
 
 ## chat-contexts/
