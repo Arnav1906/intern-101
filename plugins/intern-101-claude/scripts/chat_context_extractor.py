@@ -4,6 +4,7 @@ import sys
 import json
 import re
 import os
+import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -23,6 +24,8 @@ FAILED_RESULT_LIMIT = 600
 OK_RESULT_LIMIT = 200
 COMMAND_LIMIT = 500
 MCP_INPUT_LIMIT = 200
+MAX_BYTES = 400_000
+HANDOFF_PREFIX = 'intern101-'
 
 SKIP_PHRASES = {
     '[request interrupted by user]', 'continue', 'continue.', 'ok', 'okay',
@@ -161,12 +164,71 @@ def _clean_user_text(text):
     return text.strip()
 
 
+def _size(data):
+    return len(json.dumps(data, indent=1, ensure_ascii=False).encode('utf-8', 'replace'))
+
+
+def fit(data, max_bytes=MAX_BYTES):
+    """Shrink data until its indented JSON fits, losing the least useful detail first."""
+    turns = data['turns']
+    tools = [tool for turn in turns for tool in turn.get('tools', [])]
+    if _size(data) <= max_bytes:
+        return data
+
+    for tool in tools:
+        if not tool.get('failed'):
+            tool.pop('result', None)
+
+    originals = [turn.get('text', '') for turn in turns]
+    limit = REPLY_LIMIT
+    while _size(data) > max_bytes and limit > 300:
+        limit = max(300, limit * 3 // 4)
+        for turn, text in zip(turns, originals):
+            turn['text'] = clip(text, limit)
+
+    if _size(data) > max_bytes:
+        for tool in tools:
+            if 'result' in tool:
+                tool['result'] = clip(tool['result'], 200)
+            tool['call'] = clip(tool['call'], 150)
+
+    while _size(data) > max_bytes and len(data['turns']) > 1:
+        kept = data['turns']
+        droppable = [i for i, turn in enumerate(kept)
+                     if not any(t.get('failed') for t in turn.get('tools', []))]
+        droppable = droppable or list(range(len(kept)))
+        count = max(1, len(droppable) // 10)
+        start = (len(droppable) - count) // 2
+        gone = set(droppable[start:start + count])
+        data['turns'] = [turn for i, turn in enumerate(kept) if i not in gone]
+        data['truncated'] = True
+    return data
+
+
+def cleanup(path):
+    """Delete a handoff file this script made; refuse anything else."""
+    target = Path(path).resolve()
+    if (target.parent != Path(tempfile.gettempdir()).resolve()
+            or not target.name.startswith(HANDOFF_PREFIX) or target.suffix != '.json'):
+        print("ERROR:not a handoff file: {}".format(target), file=sys.stderr)
+        sys.exit(1)
+    target.unlink(missing_ok=True)
+    print("OK:{}".format(target))
+
+
 def main():
-    if len(sys.argv) < 2:
-        print("ERROR:usage: chat_context_extractor.py <path.jsonl>", file=sys.stderr)
+    args = sys.argv[1:]
+    if len(args) == 2 and args[0] == '--cleanup':
+        cleanup(args[1])
+        return
+    use_tmp = '--tmp' in args
+    args = [a for a in args if a != '--tmp']
+    if len(args) != 1:
+        print("ERROR:usage: chat_context_extractor.py <path.jsonl> [--tmp] | --cleanup <file>",
+              file=sys.stderr)
         sys.exit(1)
 
-    jsonl_path = Path(sys.argv[1]).resolve()
+    jsonl_path = Path(args[0]).resolve()
     if not jsonl_path.exists():
         print("ERROR:file not found: {}".format(jsonl_path), file=sys.stderr)
         sys.exit(1)
@@ -289,7 +351,7 @@ def main():
         print("ERROR:no readable turns in {}".format(jsonl_path), file=sys.stderr)
         sys.exit(1)
 
-    print(json.dumps({
+    data = {
         'session_id': session_id,
         'custom_title': redact(custom_title),
         'model': model,
@@ -304,7 +366,15 @@ def main():
         'project_root': os.getcwd(),
         'total_user': sum(1 for t in turns if t['role'] == 'user'),
         'total_assistant': sum(1 for t in turns if t['role'] == 'assistant'),
-    }))
+    }
+    data = fit(data)
+    if not use_tmp:
+        print(json.dumps(data))
+        return
+    handle, name = tempfile.mkstemp(prefix=HANDOFF_PREFIX, suffix='.json')
+    with os.fdopen(handle, 'w', encoding='utf-8', errors='replace') as out:
+        json.dump(data, out, indent=1, ensure_ascii=False)
+    print("OK:{}".format(name))
 
 
 if __name__ == '__main__':
