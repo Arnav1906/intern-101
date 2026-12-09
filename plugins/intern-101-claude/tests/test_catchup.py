@@ -1,5 +1,6 @@
 """Catchup lists saved notes without redirecting to extraction."""
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -24,8 +25,7 @@ class CatchupTests(unittest.TestCase):
             (folder / 'INDEX.md').write_text(
                 '| Date | Title | File | Summary |\n| --- | --- | --- | --- |\n'
                 f'| {previous_date} | Saved work | `saved.md` | Continue work |\n', encoding='utf-8')
-            slug = (str(project.resolve()).replace('\\', '/').replace(':', '-').replace('/', '-')
-                    .replace("'", '').replace(' ', '-').replace('_', '-').lstrip('-'))
+            slug = re.sub(r'[^A-Za-z0-9]', '-', str(project.resolve())).lstrip('-')
             history = base / '.claude' / 'projects' / slug
             history.mkdir(parents=True)
             (history / '11111111-1111-4111-8111-111111111111.jsonl').write_text('{}\n', encoding='utf-8')
