@@ -17,7 +17,7 @@ def _search_content(ctx_dir: Path, query: str) -> None:
         if f.name == "INDEX.md":
             continue
         try:
-            text = f.read_text(encoding="utf-8", errors="replace")[:3000]
+            text = f.read_text(encoding="utf-8", errors="replace")
         except OSError:
             continue
         if q not in text.lower():
@@ -57,7 +57,8 @@ def main():
 
     if args.query:
         q = args.query.lower()
-        rows = [r for r in rows if q in r["title"].lower() or q in r["filename"].lower()]
+        rows = [r for r in rows
+                if any(q in r[key].lower() for key in ("title", "filename", "ticket"))]
         if not rows:
             print("NONE")
             return

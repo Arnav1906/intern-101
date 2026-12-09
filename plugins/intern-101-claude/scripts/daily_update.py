@@ -66,7 +66,8 @@ def main():
             continue
         title = _title(text, f.name)
         print(f"\n=== {title} ===")
-        sections = _extract_sections(text, "Summary", "Key Topics", "Key Decisions & Findings")
+        sections = _extract_sections(text, "Summary", "Key Topics", "Key Decisions & Findings",
+                                     "Decisions & Constraints", "Findings")
         for heading, content in sections:
             print(f"## {heading}")
             print(content)
