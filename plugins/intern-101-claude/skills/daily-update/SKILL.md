@@ -50,7 +50,7 @@ Read these to generate your daily update? (yes / enter numbers to skip)
 
 ### Step 3 — Extract summaries only
 
-The script output from Step 1 already includes the extracted `## Summary`, `## Key Topics`, and `## Key Decisions & Findings` sections from each file. Use that output directly.
+The script output from Step 1 already includes the extracted `## Summary`, `## Key Topics`, `## Decisions & Constraints`, and `## Findings` sections (`## Key Decisions & Findings` in older notes) from each file. Use that output directly.
 
 ### Step 4 — Ask for name if unknown
 
