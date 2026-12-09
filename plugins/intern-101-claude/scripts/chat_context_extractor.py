@@ -7,10 +7,22 @@ import os
 from datetime import datetime, timezone
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).parent))
+from lib.redact import redact
+
 TOOL_KEEP = {
-    'Read', 'Write', 'Bash', 'Edit', 'Grep', 'Glob', 'Agent',
+    'Read', 'Write', 'Bash', 'PowerShell', 'Edit', 'NotebookEdit', 'Grep', 'Glob', 'Agent',
     'ExitPlanMode', 'AskUserQuestion', 'WebFetch', 'WebSearch',
 }
+# Successful output of these is noise: file bodies, or facts already in files_created/updated
+NO_SUCCESS_SNIPPET = {'Read', 'Grep', 'Glob', 'Write', 'Edit', 'NotebookEdit'}
+
+REPLY_LIMIT = 3000
+USER_LIMIT = 2000
+FAILED_RESULT_LIMIT = 600
+OK_RESULT_LIMIT = 200
+COMMAND_LIMIT = 500
+MCP_INPUT_LIMIT = 200
 
 SKIP_PHRASES = {
     '[request interrupted by user]', 'continue', 'continue.', 'ok', 'okay',
@@ -27,39 +39,86 @@ def _is_skill_injection(text):
     return False
 
 
+def clip(text, limit):
+    """Keep both ends of long text; conclusions tend to sit at the end."""
+    if len(text) <= limit:
+        return text
+    head = limit // 2
+    tail = limit - head
+    return "{} [... {} chars cut ...] {}".format(text[:head], len(text) - limit, text[-tail:])
+
+
+def _safe(text, limit):
+    # Redact before clipping so a secret cannot survive by straddling the cut
+    return clip(redact(str(text)), limit)
+
+
 def _summarise_tool(name, inp):
     if name == 'Read':
         return "Read {}".format(inp.get('file_path', ''))
     if name in ('Write', 'Edit'):
-        fp = inp.get('file_path', '')
+        return "{} {}".format(name, inp.get('file_path', ''))
+    if name == 'NotebookEdit':
+        return "NotebookEdit {}".format(inp.get('notebook_path', ''))
+    if name in ('Bash', 'PowerShell'):
         desc = inp.get('description', '')
-        return "{} {}{}".format(name, fp, " [{}]".format(desc[:60]) if desc else "")
-    if name == 'Bash':
-        label = inp.get('description', '') or inp.get('command', '')[:120]
-        return "Bash: {}".format(label)
+        command = _safe(inp.get('command', ''), COMMAND_LIMIT)
+        return "{}: {}{}".format(name, desc + " | " if desc else "", command)
     if name == 'Grep':
-        return "Grep pattern={}".format(inp.get('pattern', '')[:60])
+        return "Grep pattern={}".format(_safe(inp.get('pattern', ''), 60))
     if name == 'Glob':
         return "Glob {} in {}".format(inp.get('pattern', ''), inp.get('path', '')[:40])
     if name == 'Agent':
         label = inp.get('description', '') or inp.get('prompt', '')
-        return "Agent: {}".format(label[:80])
+        return "Agent: {}".format(_safe(label, 80))
     if name in ('WebFetch', 'WebSearch'):
         label = inp.get('url', '') or inp.get('query', '')
-        return "{}: {}".format(name, label[:80])
+        return "{}: {}".format(name, _safe(label, 80))
+    if name.startswith('mcp__'):
+        return "{} {}".format(name, _safe(json.dumps(inp, ensure_ascii=False), MCP_INPUT_LIMIT))
     return name
 
 
-def _files_modified(tool_summaries):
-    seen, files = set(), []
-    for s in tool_summaries:
-        m = re.match(r'^(?:Write|Edit)\s+(.+?)(?:\s+\[|$)', s)
-        if m:
-            p = m.group(1).strip()
-            if p and p not in seen:
-                seen.add(p)
-                files.append(p)
-    return files
+def _result_text(content):
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        return ' '.join(i.get('text', '') for i in content
+                        if isinstance(i, dict) and i.get('type') == 'text')
+    return ''
+
+
+def _record_result(item, meta, call, created, updated):
+    name, path, entry = call
+    text = _result_text(item.get('content', ''))
+    failed = bool(item.get('is_error'))
+    if failed:
+        entry['failed'] = True
+        entry['result'] = _safe(text, FAILED_RESULT_LIMIT)
+        return
+    if text and name not in NO_SUCCESS_SNIPPET:
+        entry['result'] = _safe(text, OK_RESULT_LIMIT)
+    if name not in ('Write', 'Edit', 'NotebookEdit') or not path or path in created:
+        return
+    kind = meta.get('type') if isinstance(meta, dict) else None
+    if name == 'Write' and (kind == 'create' or text.startswith('File created successfully')):
+        created.append(path)
+    elif path not in updated:
+        updated.append(path)
+
+
+def _duration(first_ts, last_ts):
+    try:
+        first = datetime.fromisoformat(first_ts.replace('Z', '+00:00'))
+        last = datetime.fromisoformat(last_ts.replace('Z', '+00:00'))
+        minutes = int((last - first).total_seconds()) // 60
+    except (ValueError, TypeError):
+        return ''
+    if minutes >= 1440:
+        return "{}d {}h".format(minutes // 1440, minutes % 1440 // 60)
+    if minutes >= 60:
+        return "{}h {}m".format(minutes // 60, minutes % 60)
+    return "{}m".format(minutes)
 
 
 def _ts_to_hhmm(ts):
@@ -83,14 +142,22 @@ def _ts_to_date(ts):
 
 
 def _clean_user_text(text):
+    # Set aside what the user typed or pasted so tag stripping cannot remove it
+    kept = []
+
+    def hold(match):
+        kept.append(match.group(2))
+        return ' \x00{}\x00 '.format(len(kept) - 1)
+
+    text = re.sub(r'<(command-args|pasted_content)\b[^>]*>(.*?)</\1\b[^>]*>', hold, text, flags=re.DOTALL)
     for pat in [
         r'<command-name>.*?</command-name>',
         r'<command-message>.*?</command-message>',
-        r'<command-args>.*?</command-args>',
         r'<local-command-stdout>.*?</local-command-stdout>',
         r'<[a-z][a-z0-9_-]*(?:\s[^>]*)?>.*?</[a-z][a-z0-9_-]*>',
     ]:
         text = re.sub(pat, '', text, flags=re.DOTALL)
+    text = re.sub(r'\x00(\d+)\x00', lambda m: kept[int(m.group(1))], text)
     return text.strip()
 
 
@@ -110,7 +177,8 @@ def main():
     first_ts = ''
     last_ts = ''
     turns = []
-    all_tool_summaries = []
+    calls = {}
+    files_created, files_updated = [], []
     sessions_seen = set()
 
     with jsonl_path.open(encoding='utf-8', errors='replace') as fh:
@@ -164,14 +232,15 @@ def main():
                         elif ct == 'tool_use':
                             name = item.get('name', '')
                             inp = item.get('input', {}) or {}
-                            if name in TOOL_KEEP:
-                                summary = _summarise_tool(name, inp)
-                                tool_summaries.append(summary)
-                                all_tool_summaries.append(summary)
+                            if name in TOOL_KEEP or name.startswith('mcp__'):
+                                entry = {'call': redact(_summarise_tool(name, inp))}
+                                tool_summaries.append(entry)
+                                path = inp.get('file_path') or inp.get('notebook_path') or ''
+                                calls[item.get('id', '')] = (name, path, entry)
                 elif isinstance(content, str):
                     texts.append(content)
 
-                prose = ' '.join(x for x in texts if x.strip())[:1200]
+                prose = _safe(' '.join(x for x in texts if x.strip()), REPLY_LIMIT)
                 if prose.strip() or tool_summaries:
                     turns.append({
                         'role': 'assistant',
@@ -181,6 +250,14 @@ def main():
                     })
 
             elif t == 'user':
+                if isinstance(content, list):
+                    for item in content:
+                        if isinstance(item, dict) and item.get('type') == 'tool_result':
+                            call = calls.get(item.get('tool_use_id', ''))
+                            if call:
+                                _record_result(item, obj.get('toolUseResult'), call,
+                                               files_created, files_updated)
+
                 if isinstance(content, str):
                     cleaned = _clean_user_text(content)
                 elif isinstance(content, list):
@@ -205,7 +282,7 @@ def main():
                 turns.append({
                     'role': 'user',
                     'hhmm': _ts_to_hhmm(ts),
-                    'text': cleaned[:600],
+                    'text': _safe(cleaned, USER_LIMIT),
                 })
 
     if not turns:
@@ -214,13 +291,15 @@ def main():
 
     print(json.dumps({
         'session_id': session_id,
-        'custom_title': custom_title,
+        'custom_title': redact(custom_title),
         'model': model,
         'date': _ts_to_date(first_ts),
         'first_ts': first_ts,
         'last_ts': last_ts,
         'turns': turns,
-        'files_modified': _files_modified(all_tool_summaries),
+        'files_created': files_created,
+        'files_updated': files_updated,
+        'duration': _duration(first_ts, last_ts),
         'session_count': len(sessions_seen),
         'project_root': os.getcwd(),
         'total_user': sum(1 for t in turns if t['role'] == 'user'),
