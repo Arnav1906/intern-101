@@ -2,6 +2,7 @@
 
 import sys
 import argparse
+import json
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent))
@@ -34,7 +35,12 @@ def main():
     parser.add_argument("--summary", required=True)
     parser.add_argument("--ticket", default="")
     parser.add_argument("--root", default=".")
-    args = parser.parse_args()
+    argv = sys.argv[1:]
+    if argv == ["--stdin"]:
+        # Titles come from session text; JSON on stdin keeps the shell from expanding it
+        values = json.loads(sys.stdin.buffer.read().decode("utf-8-sig"))
+        argv = [f"--{key}={value}" for key, value in values.items()]
+    args = parser.parse_args(argv)
 
     ctx_dir = get_chat_contexts_dir(Path(args.root))
     idx_path = ctx_dir / "INDEX.md"

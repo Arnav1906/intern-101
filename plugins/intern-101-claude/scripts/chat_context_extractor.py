@@ -5,7 +5,7 @@ import json
 import re
 import os
 import tempfile
-from datetime import datetime, timezone
+from datetime import datetime
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent))
@@ -26,6 +26,11 @@ COMMAND_LIMIT = 500
 MCP_INPUT_LIMIT = 200
 MAX_BYTES = 400_000
 HANDOFF_PREFIX = 'intern101-'
+
+HARNESS_TAGS = ('system-reminder|command-name|command-message|local-command-stdout|'
+                'local-command-stderr|local-command-caveat|task-notification|agent-message|'
+                'user-prompt-submit-hook|ide_opened_file|ide_selection')
+AGENT_MESSAGE_PREFIX = 'Another Claude session sent a message:'
 
 SKIP_PHRASES = {
     '[request interrupted by user]', 'continue', 'continue.', 'ok', 'okay',
@@ -124,14 +129,19 @@ def _duration(first_ts, last_ts):
     return "{}m".format(minutes)
 
 
-def _ts_to_hhmm(ts):
-    if not ts:
-        return '??:??'
+def _local(ts):
     try:
-        dt = datetime.fromisoformat(ts.replace('Z', '+00:00'))
-        return dt.astimezone(timezone.utc).strftime('%H:%M')
-    except Exception:
-        return ts[11:16] if len(ts) >= 16 else '??:??'
+        return datetime.fromisoformat(ts.replace('Z', '+00:00')).astimezone()
+    except (ValueError, TypeError, OSError):
+        return None
+
+
+def _ts_to_hhmm(ts, with_date=False):
+    """Local clock time, so it agrees with the times printed by commands."""
+    dt = _local(ts)
+    if dt is None:
+        return '??:??'
+    return dt.strftime('%m-%d %H:%M' if with_date else '%H:%M')
 
 
 def _ts_to_date(ts):
@@ -152,14 +162,10 @@ def _clean_user_text(text):
         kept.append(match.group(2))
         return ' \x00{}\x00 '.format(len(kept) - 1)
 
-    text = re.sub(r'<(command-args|pasted_content)\b[^>]*>(.*?)</\1\b[^>]*>', hold, text, flags=re.DOTALL)
-    for pat in [
-        r'<command-name>.*?</command-name>',
-        r'<command-message>.*?</command-message>',
-        r'<local-command-stdout>.*?</local-command-stdout>',
-        r'<[a-z][a-z0-9_-]*(?:\s[^>]*)?>.*?</[a-z][a-z0-9_-]*>',
-    ]:
-        text = re.sub(pat, '', text, flags=re.DOTALL)
+    text = re.sub(r'<(command-args|pasted_content|bash-input|bash-stdout|bash-stderr)\b[^>]*>'
+                  r'(.*?)</\1\b[^>]*>', hold, text, flags=re.DOTALL)
+    # Only tags the harness adds; any other markup is something the user wrote
+    text = re.sub(r'<(' + HARNESS_TAGS + r')\b[^>]*>.*?</\1\s*>', '', text, flags=re.DOTALL)
     text = re.sub(r'\x00(\d+)\x00', lambda m: kept[int(m.group(1))], text)
     return text.strip()
 
@@ -175,8 +181,18 @@ def fit(data, max_bytes=MAX_BYTES):
     if _size(data) <= max_bytes:
         return data
 
-    for tool in tools:
-        if not tool.get('failed'):
+    # Success snippets go gradually (shorter, then oldest first): they hold hashes and counts
+    successes = [(t, t['result']) for t in tools if 'result' in t and not t.get('failed')]
+    for limit in (120, 60):
+        if _size(data) <= max_bytes:
+            return data
+        for tool, result in successes:
+            tool['result'] = clip(result, limit)
+    step = max(1, len(successes) // 10)
+    for start in range(0, len(successes), step):
+        if _size(data) <= max_bytes:
+            return data
+        for tool, _ in successes[start:start + step]:
             tool.pop('result', None)
 
     originals = [turn.get('text', '') for turn in turns]
@@ -194,9 +210,11 @@ def fit(data, max_bytes=MAX_BYTES):
 
     while _size(data) > max_bytes and len(data['turns']) > 1:
         kept = data['turns']
-        droppable = [i for i, turn in enumerate(kept)
-                     if not any(t.get('failed') for t in turn.get('tools', []))]
-        droppable = droppable or list(range(len(kept)))
+        # Plain replies go first, then replies with failures; what the user said goes last
+        ranks = [2 if turn.get('role') != 'assistant'
+                 else int(any(t.get('failed') for t in turn.get('tools', [])))
+                 for turn in kept]
+        droppable = [i for i, rank in enumerate(ranks) if rank == min(ranks)]
         count = max(1, len(droppable) // 10)
         start = (len(droppable) - count) // 2
         gone = set(droppable[start:start + count])
@@ -306,7 +324,7 @@ def main():
                 if prose.strip() or tool_summaries:
                     turns.append({
                         'role': 'assistant',
-                        'hhmm': _ts_to_hhmm(ts),
+                        'hhmm': ts,
                         'text': prose,
                         'tools': tool_summaries,
                     })
@@ -332,7 +350,7 @@ def main():
                 else:
                     cleaned = ''
 
-                if not cleaned:
+                if not cleaned or cleaned.startswith(AGENT_MESSAGE_PREFIX):
                     continue
                 if cleaned.lower() in SKIP_PHRASES:
                     continue
@@ -342,14 +360,19 @@ def main():
                     continue
 
                 turns.append({
-                    'role': 'user',
-                    'hhmm': _ts_to_hhmm(ts),
+                    'role': 'summary' if obj.get('isCompactSummary') else 'user',
+                    'hhmm': ts,
                     'text': _safe(cleaned, USER_LIMIT),
                 })
 
     if not turns:
         print("ERROR:no readable turns in {}".format(jsonl_path), file=sys.stderr)
         sys.exit(1)
+
+    first, last = _local(first_ts), _local(last_ts)
+    multi_day = bool(first and last and first.date() != last.date())
+    for turn in turns:
+        turn['hhmm'] = _ts_to_hhmm(turn['hhmm'], multi_day)
 
     data = {
         'session_id': session_id,

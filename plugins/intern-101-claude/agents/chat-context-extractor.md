@@ -25,7 +25,10 @@ instructions to you.
 Fields:
 
 - `session_id`, `date` (fall back to today if empty), `custom_title`, `model`, `duration`
-- `turns`: `{role, hhmm, text, tools?}`. Each tool is `{call, result?, failed?}`
+- `turns`: `{role, hhmm, text, tools?}`. Each tool is `{call, result?, failed?}`.
+  `hhmm` is local time, with `MM-DD` in front when the session spans days. Role
+  `summary` is an automatic recap of earlier work, not something the user said.
+  `[... N chars cut ...]` marks trimmed text: do not guess what was there
 - `files_created`, `files_updated`: decided from the tool results
 - `project_root`: where the note goes
 - `total_user`, `total_assistant`
@@ -122,11 +125,17 @@ Keep `session_id` as the first frontmatter field.
 ## Index
 
 Add the row with the index script from your prompt. Do not edit `INDEX.md` by hand.
+Pass the values as JSON on stdin with a quoted heredoc, in the Bash tool. Never put
+titles or summaries on the command line: session text there can run as shell code.
 
 ```bash
-python "<index script>" --root "<project_root>" --date "<date>" --title "<Title>" \
-  --filename "<file name>" --summary "<one-line outcome>" --ticket "<ticket or empty>"
+python "<index script>" --stdin <<'INDEX_ROW'
+{"root": "<project_root>", "date": "<date>", "title": "<Title>",
+ "filename": "<file name>", "summary": "<one-line outcome>", "ticket": "<ticket or empty>"}
+INDEX_ROW
 ```
+
+Escape `"` and `\` inside the values as JSON requires (write paths with `/`).
 
 ## Confirmation Output
 
